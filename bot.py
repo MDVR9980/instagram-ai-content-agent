@@ -1,7 +1,8 @@
 import os
 import re
+import json
 import telebot
-from telebot import apihelper
+# from telebot import apihelper
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from dotenv import load_dotenv
 from agent import run_instagram_agent
@@ -11,10 +12,10 @@ load_dotenv()
 
 # Configure Telebot to route directly through your local v2rayN proxy (Port 10808)
 # This prevents ReadTimeout errors and stabilizes the Telegram connection 100%
-apihelper.proxy = {
-    'http': 'http://127.0.0.1:10808',
-    'https': 'http://127.0.0.1:10808'
-}
+# apihelper.proxy = {
+#     'http': 'http://127.0.0.1:10808',
+#     'https': 'http://127.0.0.1:10808'
+# }
 
 # Fetch Telegram Token securely
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -52,6 +53,33 @@ def markdown_to_html(text: str) -> str:
     return text
 
 
+def send_formatted_report(chat_id, report_text):
+    """
+    Safely split and send the report using Telegram HTML formatting.
+    """
+    html_report = markdown_to_html(report_text)
+    max_length = 4000
+    chunks = []
+    
+    while len(html_report) > 0:
+        if len(html_report) <= max_length:
+            chunks.append(html_report)
+            break
+        split_index = html_report.rfind('\n', 0, max_length)
+        if split_index == -1:
+            split_index = max_length
+        chunks.append(html_report[:split_index])
+        html_report = html_report[split_index:]
+
+    for chunk in chunks:
+        try:
+            bot.send_message(chat_id, chunk, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as e:
+            print(f"HTML Parsing failed, sending raw text: {e}")
+            raw_chunk = re.sub('<[^<]+?>', '', chunk)
+            bot.send_message(chat_id, raw_chunk, disable_web_page_preview=True)
+
+
 def start_generation(chat_id):
     """
     Triggers the agent pipeline, handles status logs and sends final draft.
@@ -69,11 +97,12 @@ def start_generation(chat_id):
         # Run autonomous content creator agent
         result = run_instagram_agent(status_callback=update_status)
         
+        # Save the raw draft locally to bypass Telegram 1024-character caption limits and ensure data integrity
+        with open("last_draft.json", "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=4)
+        
         # Delete progress status message
         bot.delete_message(chat_id, status_msg.message_id)
-        
-        # Format markdown to stable Telegram HTML
-        formatted_caption = markdown_to_html(result["caption"])
         
         # Create control buttons
         markup = InlineKeyboardMarkup()
@@ -82,15 +111,25 @@ def start_generation(chat_id):
             InlineKeyboardButton("🔄 بازسازی مجدد", callback_data="generate_post")
         )
         
-        # Send photo and formatted caption with inline buttons
+        # To bypass Telegram's 1024-character caption limit, we send a short preview as the photo caption
+        preview_caption = (
+            "📌 **پیش‌نویس پست اینستاگرام شما آماده گردید!**\n\n"
+            "گزارش کامل و کپشن نهایی در پیام متنی زیر ارسال شده است. "
+            "برای تایید و انتشار زنده روی پیج اینستاگرام خود، دکمه تایید زیر را فشار دهید."
+        )
+        
+        # Send photo with the clean short preview and control buttons
         with open(result["image_path"], 'rb') as photo:
             bot.send_photo(
                 chat_id, 
                 photo, 
-                caption=formatted_caption, 
+                caption=preview_caption, 
                 parse_mode="HTML", 
                 reply_markup=markup
             )
+            
+        # Send the detailed, beautiful full report as a separate text message
+        send_formatted_report(chat_id, result["caption"])
             
     except Exception as e:
         bot.send_message(chat_id, f"❌ خطایی رخ داد:\n`{str(e)}`", parse_mode="Markdown")
@@ -128,20 +167,26 @@ def handle_callbacks(call):
         )
         
         try:
+            # Load the original raw draft from local file (prevents any data truncation or HTML corruption)
+            if not os.path.exists("last_draft.json"):
+                raise FileNotFoundError("Could not find last_draft.json on disk.")
+                
+            with open("last_draft.json", "r", encoding="utf-8") as f:
+                draft = json.load(f)
+            
+            clean_caption = draft["caption"]
+            
             # 1. Retrieve the Telegram File ID of the sent image
             file_id = call.message.photo[-1].file_id
             
             # 2. Convert it to a public URL that Meta's servers can download
             public_image_url = get_telegram_file_url(file_id)
             
-            # 3. Extract the raw caption text (removing HTML tags to clean up)
-            clean_caption = re.sub('<[^<]+?>', '', call.message.caption)
-            
-            # 4. Import and run the actual publishing function from agent.py
+            # 3. Import and run the actual publishing function from agent.py using the full original caption
             from agent import publish_to_instagram
             success = publish_to_instagram(public_image_url, clean_caption)
             
-            # 5. Success! Update Telegram caption to notify the user
+            # 4. Success! Update Telegram caption to notify the user
             if success:
                 bot.edit_message_caption(
                     chat_id=chat_id,
